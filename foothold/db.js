@@ -5,6 +5,8 @@ import { dirname } from "node:path";
 export class UserError extends Error {}
 
 export const NOTE_CATEGORIES = ["people", "life now", "preferences", "patterns", "other"];
+export const BLOCKS = ["morning", "afternoon", "evening", "anytime"];
+export const THEMES = ["cream", "harbour", "dark"];
 const GOAL_STATUSES = ["active", "paused", "done"];
 const KEEP_VERSIONS = 20;
 
@@ -67,7 +69,15 @@ export function openStore(file) {
     CREATE TABLE IF NOT EXISTS messages (
       id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
       role TEXT NOT NULL, content TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   `);
+  // Columns added after the first release. Existing rows keep their data.
+  const addColumn = (table, name, type) => {
+    if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === name))
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+  };
+  addColumn("steps", "block", "TEXT NOT NULL DEFAULT 'anytime'");
+  addColumn("chats", "prompt_hash", "TEXT");
 
   const all = (sql, ...a) => db.prepare(sql).all(...a);
   const get = (sql, ...a) => db.prepare(sql).get(...a);
@@ -92,19 +102,21 @@ export function openStore(file) {
 
   const insertStep = (goalId, s) => {
     if (goalId != null) must("goals", goalId, "goal");
-    const r = run("INSERT INTO steps (goal_id, title, date, minutes) VALUES (?, ?, ?, ?)",
-      goalId ?? null, text(s.title, "Step title", 300), date(s.date, "Step date"), minutes(s.minutes));
+    const r = run("INSERT INTO steps (goal_id, title, date, minutes, block) VALUES (?, ?, ?, ?, ?)",
+      goalId ?? null, text(s.title, "Step title", 300), date(s.date, "Step date"), minutes(s.minutes),
+      oneOf(s.block ?? "anytime", BLOCKS, "Time of day"));
     return Number(r.lastInsertRowid);
   };
   const patchStep = (id, p) => {
     const s = must("steps", id, "step");
     if (p.goal_id != null) must("goals", p.goal_id, "goal");
-    run("UPDATE steps SET title = ?, date = ?, minutes = ?, done_at = ?, goal_id = ? WHERE id = ?",
+    run("UPDATE steps SET title = ?, date = ?, minutes = ?, done_at = ?, goal_id = ?, block = ? WHERE id = ?",
       p.title === undefined ? s.title : text(p.title, "Step title", 300),
       p.date === undefined ? s.date : date(p.date, "Step date"),
       p.minutes === undefined ? s.minutes : minutes(p.minutes),
       p.done === undefined ? s.done_at : p.done ? s.done_at ?? now() : null,
-      p.goal_id === undefined ? s.goal_id : p.goal_id, id);
+      p.goal_id === undefined ? s.goal_id : p.goal_id,
+      p.block === undefined ? s.block : oneOf(p.block, BLOCKS, "Time of day"), id);
   };
 
   const store = {
@@ -140,6 +152,16 @@ export function openStore(file) {
     updateSteps: (patches) => tx(() => patches.forEach((p) =>
       p.delete ? store.deleteStep(p.id) : patchStep(p.id, p))),
     deleteStep: (id) => { must("steps", id, "step"); run("DELETE FROM steps WHERE id = ?", id); },
+
+    /** How many different days the user has finished something. */
+    daysShownUp: () => new Set(all("SELECT done_at FROM steps WHERE done_at IS NOT NULL").map((r) => today(new Date(r.done_at)))).size,
+
+    settings: () => ({ name: "", theme: "cream", ...Object.fromEntries(all("SELECT key, value FROM settings").map((r) => [r.key, r.value])) }),
+    saveSettings: (p) => tx(() => {
+      const put = (k, v) => run("INSERT INTO settings VALUES (?, ?) ON CONFLICT DO UPDATE SET value = excluded.value", k, v);
+      if (p.name !== undefined) put("name", optText(p.name, "Name", 60));
+      if (p.theme !== undefined) put("theme", oneOf(p.theme, THEMES, "Theme"));
+    }),
 
     notes: () => all("SELECT * FROM notes ORDER BY category, id"),
     saveNote: ({ id, category, text: body }) => {
@@ -202,13 +224,30 @@ export function openStore(file) {
 
     currentChat: () => get("SELECT id FROM chats ORDER BY id DESC LIMIT 1")?.id ?? store.newChat(),
     newChat: () => Number(run("INSERT INTO chats (created_at) VALUES (?)", now()).lastInsertRowid),
+    chat: (id) => must("chats", id, "chat").id,
+    chats: () => all(`SELECT c.id, c.created_at, (SELECT content FROM messages m WHERE m.chat_id = c.id ORDER BY m.id LIMIT 1) AS first
+      FROM chats c ORDER BY c.id DESC`).filter((c) => c.first)
+      .map(({ first, ...c }) => ({ ...c, title: JSON.parse(first)[1]?.text.slice(0, 80) ?? "Chat" })),
+    /**
+     * Thinking blocks are only valid under the exact prompt that produced them.
+     * After an update changes the prompt, drop them once so old chats still work.
+     */
+    alignChat: (id, hash) => tx(() => {
+      if (must("chats", id, "chat").prompt_hash === hash) return;
+      for (const m of all("SELECT id, content FROM messages WHERE chat_id = ? AND role = 'assistant'", id)) {
+        const kept = JSON.parse(m.content).filter((b) => !["thinking", "redacted_thinking"].includes(b.type));
+        if (kept.length) run("UPDATE messages SET content = ? WHERE id = ?", JSON.stringify(kept), m.id);
+        else run("DELETE FROM messages WHERE id = ?", m.id);
+      }
+      run("UPDATE chats SET prompt_hash = ? WHERE id = ?", hash, id);
+    }),
     messages: (chatId) => all("SELECT role, content FROM messages WHERE chat_id = ? ORDER BY id", chatId)
       .map((m) => ({ role: m.role, content: JSON.parse(m.content) })),
     appendMessages: (chatId, msgs) => tx(() => msgs.forEach((m) =>
       run("INSERT INTO messages (chat_id, role, content) VALUES (?, ?, ?)", chatId, m.role, JSON.stringify(m.content)))),
 
     exportAll: () => Object.fromEntries(
-      ["goals", "steps", "notes", "apps", "app_versions", "app_data", "chats", "messages"]
+      ["settings", "goals", "steps", "notes", "apps", "app_versions", "app_data", "chats", "messages"]
         .map((t) => [t, all(`SELECT * FROM ${t}`)])),
   };
   return store;

@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import Anthropic from "@anthropic-ai/sdk";
-import { NOTE_CATEGORIES, UserError, today } from "./db.js";
+import { BLOCKS, NOTE_CATEGORIES, UserError, today } from "./db.js";
 
 // Read per call: .env is loaded after this module is imported.
 const modelId = () => process.env.FOOTHOLD_MODEL || "claude-opus-5-6";
@@ -12,7 +13,7 @@ Each user message comes with a <context> block written by the app: the date, goa
 
 Planning
 - When the user names something they want, create the goal with a first week or two of dated steps, not the whole journey. If a detail you lack would change the plan, ask one question first; otherwise make a sensible assumption and say what it was.
-- A step is one concrete action that fits in a normal day, usually 5 to 45 minutes. Look at what is already on each day and keep the load realistic.
+- A step is one concrete action that fits in a normal day, usually 5 to 45 minutes. Look at what is already on each day and keep the load realistic. Give a step a time of day (block) when it has a natural one.
 - When life gets in the way, change the plan with update_steps: move, shrink or drop steps. Do not stack missed work on top of today. Never scold.
 
 Notebook
@@ -33,9 +34,10 @@ Replies
 const str = (description) => ({ type: "string", description });
 const int = (description) => ({ type: "integer", description });
 const DATE = str("yyyy-mm-dd");
+const BLOCK = { type: "string", enum: BLOCKS, description: "Time of day" };
 const stepSchema = {
   type: "object",
-  properties: { title: str("One concrete action"), date: DATE, minutes: int("Estimated minutes, 1 to 1440") },
+  properties: { title: str("One concrete action"), date: DATE, minutes: int("Estimated minutes, 1 to 1440"), block: BLOCK },
   required: ["title", "date"],
 };
 const obj = (properties, required = []) => ({ type: "object", properties, required });
@@ -51,7 +53,7 @@ const TOOLS = [
     obj({ goal_id: int("Goal id"), steps: { type: "array", items: stepSchema } }, ["steps"]),
     (s, i) => s.addSteps(i.goal_id ?? null, i.steps)],
   ["update_steps", "Change several steps at once: rename, move to another date, resize, tick off or delete. Either all changes apply or none do.",
-    obj({ changes: { type: "array", items: obj({ id: int("Step id"), title: str("New title"), date: DATE, minutes: int("New estimate"), done: { type: "boolean" }, delete: { type: "boolean" } }, ["id"]) } }, ["changes"]),
+    obj({ changes: { type: "array", items: obj({ id: int("Step id"), title: str("New title"), date: DATE, minutes: int("New estimate"), block: BLOCK, done: { type: "boolean" }, delete: { type: "boolean" } }, ["id"]) } }, ["changes"]),
     (s, i) => s.updateSteps(i.changes)],
   ["list_steps", "List all steps, done or not, between two dates inclusive. Use it for history or dates beyond the context block.",
     obj({ from: DATE, to: DATE }, ["from", "to"]),
@@ -71,6 +73,8 @@ const TOOLS = [
 ].map(([name, description, input_schema, run]) => ({ name, description, input_schema, run }));
 
 const toolDefs = TOOLS.map(({ name, description, input_schema }) => ({ name, description, input_schema, eager_input_streaming: true }));
+
+const PROMPT_HASH = createHash("sha256").update(SYSTEM + JSON.stringify(toolDefs)).digest("hex");
 
 /** Eager streaming skips the API's own validation, so check inputs here. */
 export function schemaError(schema, v, path = "input") {
@@ -111,9 +115,10 @@ function runTool(store, block) {
 export function context(store, nowDate = new Date()) {
   const day = today(nowDate);
   const until = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + 13);
-  const step = ({ id, goal_id, title, date, minutes, done_at }) => ({ id, goal_id, title, date, minutes, done: !!done_at });
+  const step = ({ id, goal_id, title, date, minutes, block, done_at }) => ({ id, goal_id, title, date, minutes, block, done: !!done_at });
   const data = {
     now: `${nowDate.toLocaleDateString("en-GB", { weekday: "long" })} ${day} ${nowDate.toTimeString().slice(0, 5)}`,
+    user_name: store.settings().name || null,
     goals: store.goals().map(({ created_at, ...g }) => g),
     missed_steps: store.missed(day).map(step),
     next_14_days: store.steps(day, today(until)).map(step),
@@ -162,6 +167,7 @@ export function explain(e) {
  */
 export async function chat({ store, client, chatId, userText, emit }) {
   const model = modelId();
+  store.alignChat(chatId, PROMPT_HASH);
   const history = store.messages(chatId);
   const fresh = [{ role: "user", content: [{ type: "text", text: context(store) }, { type: "text", text: userText }] }];
   let safe = 0; // messages up to here form a valid history if the turn stops early

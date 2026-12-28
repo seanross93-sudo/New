@@ -38,3 +38,7 @@ start a new chat now and then; the plan and notebook carry over. Set
 ## Tests
 
 `npm test` runs against a scripted stand-in for Claude, so it needs no key.
+
+## Updating
+
+`git pull`, then restart `npm start`. Your data is kept and upgraded automatically.

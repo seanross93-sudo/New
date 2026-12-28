@@ -1,18 +1,14 @@
 const $ = (s) => document.querySelector(s);
-const HOLDS = [
-  "M6 13C5 6 13 2 20 4s9 9 6 16-9 9-15 7S7 20 6 13Z",
-  "M4 17C4 9 11 6 17 5s11 4 11 10-3 12-12 12S4 24 4 17Z",
-  "M8 7c6-5 14-3 18 3s1 12-4 15-12 3-16-3S2 12 8 7Z",
-];
-const VIEWS = [["today", "Today"], ["goals", "Goals"], ["notebook", "Notebook"], ["apps", "Apps"]];
+const VIEWS = [["home", "Assistant"], ["goals", "Goals"], ["apps", "Apps"], ["you", "You"]];
 const TOOL_TEXT = {
   create_goal: "Made a goal", update_goal: "Updated a goal", add_steps: "Added steps", update_steps: "Changed the plan",
-  list_steps: "Looked at your steps", save_note: "Wrote in the notebook", delete_note: "Removed a note",
+  list_steps: "Looked at your steps", save_note: "Wrote in your notebook", delete_note: "Removed a note",
   read_app: "Opened the app's code", build_app: "Built an app",
 };
 let S; // latest server state
-let view = "today";
-let day = null; // selected date on Today
+let view = "home";
+let chatId = null; // null means the latest chat
+let day = null; // selected date on the home screen
 let openApp = null;
 let sending = false;
 
@@ -26,7 +22,7 @@ function h(tag, props = {}, ...kids) {
     else if (k === "value") el.value = v;
     else el.setAttribute(k, v === true ? "" : v);
   }
-  el.append(...kids.flat().filter((x) => x != null && x !== false));
+  el.append(...kids.flat(9).filter((x) => x != null && x !== false));
   return el;
 }
 
@@ -59,7 +55,8 @@ async function act(fn) {
   }
 }
 async function refresh() {
-  S = await api("GET", "/api/state");
+  S = await api("GET", chatId ? `/api/state/${chatId}` : "/api/state");
+  document.documentElement.dataset.theme = S.settings.theme;
   render();
 }
 
@@ -72,23 +69,25 @@ const addDays = (iso, n) => {
 };
 const dayName = (iso) => iso === S.today ? "Today" : iso === addDays(S.today, 1) ? "Tomorrow" : asDate(iso).toLocaleDateString("en-GB", { weekday: "long" });
 const goalOf = (s) => S.goals.find((g) => g.id === s.goal_id);
-const colour = (goalId) => goalId == null ? "cx" : `c${goalId % 6}`;
 const patch = (id, p) => act(() => api("PATCH", "/api/steps", { changes: [{ id, ...p }] }));
 
-function holdButton(s) {
+function tick(s) {
   const b = h("button", {
-    class: `hold ${colour(s.goal_id)}`, role: "checkbox", "aria-checked": String(!!s.done_at), "aria-label": s.title,
+    class: "tick", role: "checkbox", "aria-checked": String(!!s.done_at), "aria-label": s.title,
     "data-focus": `step-${s.id}`, onclick: () => patch(s.id, { done: !s.done_at }),
   });
-  b.innerHTML = `<svg viewBox="0 0 32 32" aria-hidden="true"><path d="${HOLDS[s.id % HOLDS.length]}"/><circle cx="16" cy="15" r="2.5"/></svg>`;
+  b.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10.5"/><path d="m7.5 12.3 3 3 6-6.3"/></svg>';
   return b;
 }
 function stepRow(s, showDate) {
   const meta = [showDate && fmt(s.date), goalOf(s)?.title, s.minutes && `${s.minutes} min`].filter(Boolean).join(", ");
-  return h("li", { class: `step${s.done_at ? " done" : ""}` }, holdButton(s),
+  return h("li", { class: `item${s.done_at ? " done" : ""}` }, tick(s),
     h("div", {}, h("div", { class: "title" }, s.title), meta && h("div", { class: "muted" }, meta)),
     h("button", { class: "more", "aria-label": `Edit ${s.title}`, onclick: () => editStep(s) }, "Edit"));
 }
+const appRow = (a) => h("button", { class: "item app", onclick: () => { openApp = a.id; go("apps"); } },
+  h("span", { class: "icon", "aria-hidden": "true" }, a.icon), h("span", {}, h("b", {}, a.title), h("span", { class: "muted" }, a.description)),
+  h("span", { class: "chev", "aria-hidden": "true" }, "›"));
 
 /** One dialog for every form. fields: [name, label, type, value, options?] */
 function formDialog(title, fields, onSave, onDelete) {
@@ -124,11 +123,16 @@ function confirmDialog(title, detail, label, fn) {
 }
 const mins = (v) => (v ? Number(v) : null);
 const goalOptions = () => [["", "No goal"], ...S.goals.map((g) => [String(g.id), g.title])];
+const blockOptions = () => S.blocks.map((b) => [b, cap(b)]);
 const editStep = (s) => formDialog("Edit step", [
-  ["title", "Step", "text", s.title], ["date", "Date", "date", s.date], ["minutes", "Minutes", "number", s.minutes],
-  ["goal_id", "Goal", "select", String(s.goal_id ?? ""), goalOptions()],
-], (v) => patch(s.id, { title: v.title, date: v.date, minutes: mins(v.minutes), goal_id: v.goal_id ? Number(v.goal_id) : null }),
+  ["title", "Step", "text", s.title], ["date", "Date", "date", s.date], ["block", "Time of day", "select", s.block, blockOptions()],
+  ["minutes", "Minutes", "number", s.minutes], ["goal_id", "Goal", "select", String(s.goal_id ?? ""), goalOptions()],
+], (v) => patch(s.id, { ...v, minutes: mins(v.minutes), goal_id: v.goal_id ? Number(v.goal_id) : null }),
 () => patch(s.id, { delete: true }));
+const addStep = (block) => formDialog(`Add to ${dayName(day).toLowerCase() === "today" ? "today" : dayName(day)}`, [
+  ["title", "Step", "text"], ["block", "Time of day", "select", block, blockOptions()],
+  ["minutes", "Minutes (optional)", "number"], ["goal_id", "Goal", "select", "", goalOptions()],
+], (v) => act(() => api("POST", "/api/steps", { ...v, date: day, minutes: mins(v.minutes), goal_id: v.goal_id ? Number(v.goal_id) : null })));
 
 function editGoal(g) {
   formDialog(g ? "Edit goal" : "New goal", [
@@ -147,46 +151,43 @@ const editNote = (n) => formDialog(n ? "Edit note" : "New note", [
 const cap = (s) => s[0].toUpperCase() + s.slice(1);
 
 const pages = {
-  today() {
+  home() {
     day ??= S.today;
     const steps = S.steps.filter((s) => s.date === day);
     const done = steps.filter((s) => s.done_at).length;
-    const total = steps.reduce((n, s) => n + (s.done_at ? 0 : s.minutes ?? 0), 0);
+    const hour = new Date().getHours();
+    const hello = `Good ${hour < 12 ? "morning" : hour < 18 ? "afternoon" : "evening"}`;
     // Show whichever week the selected day is in.
     const start = addDays(S.weekStart, 7 * Math.floor(Math.round((asDate(day) - asDate(S.weekStart)) / 864e5) / 7));
-    const week = Array.from({ length: 7 }, (_, i) => addDays(start, i));
     const shift = (n) => () => { day = addDays(day, n); render(); };
+    const long = asDate(day).toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" });
     return [
-      h("div", { class: "head" },
-        h("div", {}, h("h1", {}, dayName(day)), h("p", { class: "muted" }, fmt(day) + (steps.length ? `, ${done} of ${steps.length} done` : "") + (total ? `, ${total} min left` : ""))),
-        h("div", { class: "row" },
-          h("button", { class: "plain", disabled: start <= S.weekStart, onclick: shift(-7) }, "Earlier"),
-          h("button", { class: "plain", disabled: start >= addDays(S.weekStart, 21), onclick: shift(7) }, "Later"))),
-      h("div", { class: "week" }, week.map((d) => {
-        const left = S.steps.filter((s) => s.date === d && !s.done_at).length;
-        return h("button", { "aria-pressed": String(d === day), "data-focus": `day-${d}`, "aria-label": `${dayName(d)} ${fmt(d)}, ${left} steps left`, onclick: () => { day = d; render(); } },
-          h("small", {}, asDate(d).toLocaleDateString("en-GB", { weekday: "short" })), h("b", {}, String(asDate(d).getDate())), h("small", {}, left ? `${left} left` : "\u00a0"));
-      })),
-      day === S.today && S.missed.length > 0 && h("section", { class: "panel" },
-        h("h2", {}, "Still open from earlier"),
-        h("ul", {}, S.missed.map((s) => stepRow(s, true))),
+      h("div", { class: "head" }, h("div", {},
+        day === S.today ? h("h1", {}, hello, S.settings.name && [", ", h("b", {}, S.settings.name)]) : h("h1", {}, dayName(day)),
+        h("p", {}, long + (steps.length ? `, ${done} of ${steps.length} done` : ""))),
+      day !== S.today && h("button", { class: "plain", onclick: () => { day = S.today; render(); } }, "Back to today")),
+      h("div", { class: "week" },
+        h("button", { class: "turn", "aria-label": "Previous week", disabled: start <= S.weekStart, onclick: shift(-7) }, "‹"),
+        h("div", { class: "days7" }, Array.from({ length: 7 }, (_, i) => addDays(start, i)).map((d) => {
+          const left = S.steps.filter((s) => s.date === d && !s.done_at).length;
+          return h("button", { "aria-pressed": String(d === day), "data-focus": `day-${d}`, "aria-label": `${dayName(d)} ${fmt(d)}, ${left} left`, onclick: () => { day = d; render(); } },
+            h("small", {}, asDate(d).toLocaleDateString("en-GB", { weekday: "short" })), h("b", {}, String(asDate(d).getDate())), h("i", { class: left ? "has" : "" }));
+        })),
+        h("button", { class: "turn", "aria-label": "Next week", disabled: start >= addDays(S.weekStart, 21), onclick: shift(7) }, "›")),
+      day === S.today && S.missed.length > 0 && h("div", { class: "nudge" },
+        h("p", {}, S.missed.length === 1 ? `“${S.missed[0].title}” is still open from ${fmt(S.missed[0].date)}. Want to find it a better day?` : `${S.missed.length} steps are still open from earlier. Want me to find them better days?`),
         h("div", { class: "row" },
           h("button", { onclick: () => ask("I've missed some steps. Please rework my plan so it's realistic from today, and don't pile it all onto one day.") }, "Rework my plan"),
-          h("button", { class: "plain", onclick: () => act(() => api("PATCH", "/api/steps", { changes: S.missed.map((s) => ({ id: s.id, date: S.today })) })) }, "Move all to today"))),
-      h("section", { class: "panel" },
-        steps.length ? h("ul", {}, steps.map((s) => stepRow(s))) : h("p", { class: "empty" }, "Nothing planned. Add a step here, or tell the assistant what you want to work on."),
-        h("form", {
-          class: "inline",
-          onsubmit: (e) => {
-            e.preventDefault();
-            const v = Object.fromEntries(new FormData(e.target));
-            act(async () => {
-              await api("POST", "/api/steps", { title: v.title, minutes: mins(v.minutes), date: day });
-              e.target.reset(); // render() keeps drafts, so clear this one
-            });
-          },
-        }, h("input", { name: "title", "aria-label": "New step", placeholder: "Add a step", required: true, maxlength: 300, "data-focus": "add-step" }),
-        h("input", { name: "minutes", type: "number", min: 1, max: 1440, "aria-label": "Minutes", placeholder: "Min" }), h("button", {}, "Add"))),
+          h("button", { class: "ghost", onclick: () => act(() => api("PATCH", "/api/steps", { changes: S.missed.map((s) => ({ id: s.id, date: S.today })) })) }, "Move to today"))),
+      !steps.length && h("div", { class: "card" }, h("p", { class: "empty" }, "Nothing planned yet. Tell your assistant what you want to work on, and it will appear here as steps."),
+        starters()),
+      steps.length > 0 && S.blocks.filter((b) => steps.some((s) => s.block === b)).map((b) => [
+        h("h2", { class: "eyebrow" }, cap(b), h("button", { class: "quiet", "aria-label": `Add a step to ${b}`, onclick: () => addStep(b) }, "Add")),
+        h("ul", {}, steps.filter((s) => s.block === b).map((s) => stepRow(s))),
+      ]),
+      h("div", { class: "row" }, h("button", { class: "plain", onclick: () => addStep("anytime") }, "Add a step"),
+        steps.length > 0 && h("button", { class: "quiet", onclick: () => ask("Help me plan this week.") }, "Help me plan this week")),
+      S.apps.length > 0 && [h("h2", { class: "eyebrow" }, "Built for you"), S.apps.slice(0, 3).map(appRow)],
     ];
   },
   goals() {
@@ -196,7 +197,7 @@ const pages = {
         h("button", { class: "plain", onclick: () => editGoal() }, "Add by hand"))),
       S.goals.length ? S.goals.map((g) => {
         const list = h("div", {});
-        return h("section", { class: `panel goal ${colour(g.id)}` },
+        return h("section", { class: "card" },
           h("div", { class: "row between" }, h("h2", {}, g.title), h("button", { class: "more", "aria-label": `Edit ${g.title}`, onclick: () => editGoal(g) }, "Edit")),
           g.why && h("p", {}, g.why),
           h("progress", { max: Math.max(g.total, 1), value: g.done, "aria-label": `${g.title} progress` }),
@@ -207,17 +208,25 @@ const pages = {
               try { list.replaceChildren(h("ul", {}, (await api("GET", `/api/goals/${g.id}/steps`)).map((s) => stepRow(s, true)))); } catch (err) { toast(err.message); }
             },
           }, h("summary", {}, "All steps"), list));
-      }) : h("p", { class: "panel empty" }, "No goals yet. Say what you'd like to change and the assistant will break it into small dated steps."),
+      }) : h("p", { class: "card empty" }, "No goals yet. Say what you'd like to change and the assistant will break it into small dated steps."),
     ];
   },
-  notebook() {
+  you() {
     return [
-      h("div", { class: "head" }, h("div", {}, h("h1", {}, "Notebook"), h("p", { class: "muted" }, "Everything the assistant remembers about you. Edit or delete any of it.")),
-        h("button", { onclick: () => editNote() }, "Add note")),
+      h("div", { class: "head" }, h("h1", {}, "You")),
+      h("section", { class: "card" }, h("form", {
+        class: "fields",
+        onsubmit: (e) => { e.preventDefault(); act(() => api("PATCH", "/api/settings", Object.fromEntries(new FormData(e.target)))); },
+      },
+      h("div", {}, h("label", { for: "name" }, "What should we call you?"), h("input", { id: "name", name: "name", maxlength: 60, value: S.settings.name })),
+      h("div", {}, h("label", { for: "theme" }, "Colours"), h("select", { id: "theme", name: "theme" }, S.themes.map((t) => h("option", { value: t, selected: t === S.settings.theme }, cap(t))))),
+      h("div", {}, h("button", {}, "Save")))),
+      h("h2", { class: "eyebrow" }, "Notebook", h("button", { class: "quiet", onclick: () => editNote() }, "Add note")),
       S.notes.length ? S.categories.filter((c) => S.notes.some((n) => n.category === c)).map((c) =>
-        h("section", { class: "panel" }, h("h2", {}, cap(c)), S.notes.filter((n) => n.category === c).map((n) =>
+        h("section", { class: "card" }, h("h2", {}, cap(c)), S.notes.filter((n) => n.category === c).map((n) =>
           h("div", { class: "note" }, h("p", {}, n.text), h("button", { class: "more", "aria-label": `Edit note: ${n.text}`, onclick: () => editNote(n) }, "Edit")))))
-        : h("p", { class: "panel empty" }, "Empty for now. The assistant adds useful facts as you talk, or you can write your own."),
+        : h("p", { class: "card empty" }, "Everything your assistant remembers about you will be listed here. You can edit or delete any of it."),
+      h("p", { class: "muted" }, h("a", { href: "/api/export", download: "foothold-backup.json" }, "Download a backup")),
     ];
   },
   apps() {
@@ -231,11 +240,10 @@ const pages = {
       appFrame(a),
     ];
     return [
-      h("div", { class: "head" }, h("div", {}, h("h1", {}, "Apps"), h("p", { class: "muted" }, "Small tools built for you. They run sealed off, with no internet access.")),
+      h("div", { class: "head" }, h("div", {}, h("h1", {}, "Apps built for you"), h("p", {}, "Small tools built for you. They run sealed off, with no internet access.")),
         h("button", { onclick: () => ask("Build me an app that ", false) }, "Build an app")),
-      S.apps.length ? h("div", { class: "apps" }, S.apps.map((x) => h("button", { onclick: () => { openApp = x.id; render(); } },
-        h("span", { class: "icon", "aria-hidden": "true" }, x.icon), h("b", {}, x.title), h("span", { class: "muted" }, x.description))))
-        : h("p", { class: "panel empty" }, "No apps yet. Try asking for a dinner planner, a monthly budget or a workout log."),
+      S.apps.length ? S.apps.map(appRow)
+        : h("p", { class: "card empty" }, "No apps yet. Try asking for a dinner planner, a monthly budget or a workout log."),
     ];
   },
 };
@@ -249,8 +257,9 @@ async function versions(a) {
 
 /* Mini-apps: keep the live frame across re-renders so half-typed entries survive. */
 let frame = null;
+const frameKey = (a) => `${a.id}:${a.version}:${S.settings.theme}`;
 function appFrame(a) {
-  const key = `${a.id}:${a.version}`;
+  const key = frameKey(a);
   if (frame?.dataset.key !== key || !frame.isConnected)
     frame = h("iframe", { class: "frame", sandbox: "allow-scripts allow-forms", src: `/run/${a.id}`, title: a.title, "data-key": key, "data-app": a.id });
   return frame;
@@ -277,27 +286,43 @@ addEventListener("message", async (e) => {
 
 function go(v) {
   document.body.classList.toggle("chatting", v === "chat");
+  const moved = v !== "chat" && v !== view;
   if (v !== "chat") view = v;
   render();
+  if (moved) $("#main").scrollTop = 0;
   if (v === "chat") $("#msg").focus();
 }
+function starters() {
+  return h("div", { class: "starters" }, ["Help me get fitter without a gym", "Build me a dinner planner for the week", "I've got too much on. Help me sort it out"]
+    .map((t) => h("button", { class: "plain", onclick: () => ask(t) }, t)));
+}
+function chatHistory() {
+  const d = h("dialog", { "aria-labelledby": "dlg", onclose: () => d.remove() }, h("h2", { id: "dlg" }, "Your chats"),
+    S.chats.length ? S.chats.map((c) => h("button", { class: "item", onclick: () => { d.close(); chatId = c.id; act(async () => go("chat")); } },
+      h("span", {}, c.title), h("span", { class: "muted" }, new Date(c.created_at).toLocaleDateString("en-GB")))) : h("p", { class: "empty" }, "No chats yet."),
+    h("div", { class: "row" }, h("button", { onclick: () => { d.close(); newChat(); } }, "New chat"), h("button", { class: "plain", onclick: () => d.close() }, "Close")));
+  document.body.append(d);
+  d.showModal();
+}
+const newChat = () => act(async () => { chatId = (await api("POST", "/api/chat/new")).id; go("chat"); });
 function render() {
   const chatting = document.body.classList.contains("chatting");
-  $("#nav").replaceChildren(
-    h("div", { class: "brand" }, h("img", { src: "/icon.svg", alt: "" }), "Foothold"),
-    ...[...VIEWS, ["chat", "Chat"]].map(([v, t]) => h("button", {
-      class: v === "chat" ? "chatTab" : "", "data-focus": `nav-${v}`,
-      "aria-current": (v === "chat" ? chatting : view === v && !chatting) ? "page" : null, onclick: () => go(v),
-    }, t)),
-    h("a", { href: "/api/export", download: "foothold-backup.json" }, "Download backup"));
+  $("#top").replaceChildren(
+    chatting ? h("button", { class: "quiet", onclick: () => go(view) }, "‹ Back") : h("div", { class: "brand" }, h("img", { src: "/icon.svg", alt: "" }), h("span", {}, "Foot", h("b", {}, "hold"))),
+    h("div", { class: "row" },
+      !chatting && S.daysShownUp > 0 && h("span", { class: "days", title: "Days you showed up" }, `${S.daysShownUp} ${S.daysShownUp === 1 ? "day" : "days"}`),
+      h("button", { class: "quiet", disabled: sending, onclick: chatHistory }, "Chats"),
+      chatting && h("button", { class: "quiet", disabled: sending, onclick: newChat }, "New chat")));
+  $("#composer").hidden = !chatting && view !== "home";
+  $("#nav").replaceChildren(...VIEWS.map(([v, t]) => h("button", {
+    "data-focus": `nav-${v}`, "aria-current": view === v ? "page" : null, onclick: () => { if (v === "apps" && view === "apps" && !chatting) openApp = null; go(v); },
+  }, t)));
   const main = $("#main");
-  const showingLiveApp = view === "apps" && frame?.isConnected && S.apps.some((a) => a.id === openApp && frame.dataset.key === `${a.id}:${a.version}`);
+  const showingLiveApp = view === "apps" && frame?.isConnected && S.apps.some((a) => a.id === openApp && frame.dataset.key === frameKey(a));
   if (!showingLiveApp) { // moving an iframe in the DOM would reload it
     const focus = document.activeElement?.dataset?.focus;
-    const draft = $("#main .inline input")?.value;
-    main.replaceChildren(...pages[view]().flat().filter(Boolean));
+    main.replaceChildren(...pages[view]().flat(9).filter(Boolean));
     if (focus) document.querySelector(`[data-focus="${focus}"]`)?.focus();
-    if (draft && $("#main .inline input")) $("#main .inline input").value = draft;
   }
   if (!sending) renderLog();
 }
@@ -325,10 +350,7 @@ function bubble(m) {
 }
 function scrollLog() { $("#log").scrollTop = $("#log").scrollHeight; }
 function renderLog() {
-  $("#log").replaceChildren(...(S.chat.length ? S.chat.map(bubble) : [h("div", {},
-    h("p", {}, "What would you like to be different in a few months? Tell me in your own words and we'll make a plan."),
-    h("div", { class: "starters" }, ["Help me get fitter without a gym", "Build me a dinner planner for the week", "I've got too much on. Help me sort it out"]
-      .map((t) => h("button", { class: "plain", onclick: () => ask(t) }, t))))]));
+  $("#log").replaceChildren(...(S.chat.length ? S.chat.map(bubble) : [h("div", {}, h("h1", {}, "What do you want to be different?"), starters())]));
   scrollLog();
 }
 function ask(text, sendNow = true) {
@@ -340,7 +362,9 @@ function ask(text, sendNow = true) {
 async function send(text) {
   if (sending || !text.trim()) return;
   sending = true;
-  $("#send").disabled = $("#newChat").disabled = true;
+  $("#send").disabled = true;
+  chatId = S.chatId; // stay in this chat for the whole reply
+  go("chat");
   if (!S.chat.length) $("#log").replaceChildren();
   const reply = { role: "assistant", text: "", tools: [] };
   const mine = bubble({ role: "user", text });
@@ -358,7 +382,7 @@ async function send(text) {
     if (near) scrollLog();
   };
   try {
-    const r = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
+    const r = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, chat_id: chatId }) });
     if (!r.ok) throw new Error((await r.json()).error);
     const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
     let buf = "";
@@ -384,7 +408,7 @@ async function send(text) {
   }
   status.remove();
   sending = false;
-  $("#send").disabled = $("#newChat").disabled = false;
+  $("#send").disabled = false;
   await refresh().catch(() => {});
   if (error) {
     $("#log").append(h("p", { class: "error", role: "alert" }, error));
@@ -402,11 +426,10 @@ $("#composer").addEventListener("submit", (e) => {
 $("#msg").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); }
 });
-$("#newChat").addEventListener("click", () => act(() => api("POST", "/api/chat/new")));
 // Pick up the new date after midnight or sleep.
 document.addEventListener("visibilitychange", () => {
   if (document.hidden || sending || document.querySelector("dialog")) return;
   const was = S?.today;
   refresh().then(() => { if (day === was) { day = S.today; render(); } }).catch(() => {});
 });
-refresh().catch((e) => $("#main").replaceChildren(h("p", { class: "panel" }, e.message)));
+refresh().catch((e) => $("#main").replaceChildren(h("p", { class: "card" }, e.message)));
