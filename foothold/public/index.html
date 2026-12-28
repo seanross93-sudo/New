@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en-GB" data-theme="cream">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Foothold</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header id="top"></header>
+<main id="main" tabindex="-1"></main>
+<section id="chat" aria-label="Chat"><div id="log" role="log" aria-live="polite"></div></section>
+<footer>
+  <form id="composer">
+    <label class="sr" for="msg">Message your assistant</label>
+    <textarea id="msg" rows="1" placeholder="Tell your assistant what's on your mind"></textarea>
+    <button id="send" aria-label="Send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+  </form>
+  <nav id="nav" aria-label="Sections"></nav>
+</footer>
+<div id="toast" role="status"></div>
+<noscript>Foothold needs JavaScript.</noscript>
+</body>
+</html>
